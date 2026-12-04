@@ -108,19 +108,64 @@ def get_1d_rotary_pos_embed(
     else:
         return torch.polar(torch.ones_like(freqs), freqs)
 
+def _detect_base_resolution(diffusion_model: nn.Module, vae_scale: int = 8) -> tuple[int, int]:
+    def _to_pair(val) -> tuple[int, int] | None:
+        if isinstance(val, int) and val > 0:
+            return (val, val)
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            try:
+                w, h = int(val[0]), int(val[1])
+                if w > 0 and h > 0:
+                    return (w, h)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    configs = [
+        diffusion_model,
+        getattr(diffusion_model, "config", None),
+        getattr(getattr(diffusion_model, "transformer", None), "config", None),
+        getattr(getattr(diffusion_model, "model", None), "config", None),
+    ]
+    for obj in configs:
+        if obj is None:
+            continue
+        for attr in ("base_resolution", "image_size"):
+            pair = _to_pair(getattr(obj, attr, None))
+            if pair is not None:
+                return pair
+        sample_size = getattr(obj, "sample_size", None)
+        pair = _to_pair(sample_size)
+        if pair is not None:
+            return (pair[0] * vae_scale, pair[1] * vae_scale)
+
+    return (1024, 1024)
+
 
 class FluxPosEmbed(nn.Module):
-    def __init__(self, theta: int, axes_dim: list[int], method: str = 'yarn', dype: bool = True,
-                 dype_exponent: float = 2.0):
+    def __init__(
+        self,
+        theta: int,
+        axes_dim: list[int],
+        method: str = "ntk",
+        dype: bool = True,
+        dype_exponent: float = 2.0,
+        spatial_axes: tuple[int, int] = (1, 2),
+        base_resolution: tuple[int, int] = (1024, 1024),
+        patch_size: int = 2,
+    ):
         super().__init__()
         self.theta = theta
-        self.axes_dim = axes_dim
+        self.axes_dim = list(axes_dim)
+        self.spatial_axes = set(ax for ax in spatial_axes if ax < len(self.axes_dim))
         self.method = method
-        self.dype = dype if method != 'base' else False
+        self.dype = dype if method != "base" else False
         self.dype_exponent = dype_exponent
         self.current_timestep = 1.0
-        self.base_resolution = 1024
-        self.base_patches = (self.base_resolution // 8) // 2
+        self.base_resolution = base_resolution
+        base_h_patches = max(1, (base_resolution[1] // 8) // max(1, patch_size))
+        base_w_patches = max(1, (base_resolution[0] // 8) // max(1, patch_size))
+        self.base_patches = min(base_h_patches, base_w_patches)
 
     def set_timestep(self, timestep: float):
         self.current_timestep = timestep
@@ -134,32 +179,44 @@ class FluxPosEmbed(nn.Module):
         for i in range(n_axes):
             axis_pos = pos[..., i]
             axis_dim = self.axes_dim[i]
+            is_spatial = i in self.spatial_axes
 
             common_kwargs = {
-                'dim': axis_dim,
-                'pos': axis_pos,
-                'theta': self.theta,
-                'repeat_interleave_real': True,
-                'use_real': True,
-                'freqs_dtype': freqs_dtype
+                "dim": axis_dim,
+                "pos": axis_pos,
+                "theta": self.theta,
+                "repeat_interleave_real": True,
+                "use_real": True,
+                "freqs_dtype": freqs_dtype,
             }
             dype_kwargs = {
-                'dype': self.dype,
-                'current_timestep': self.current_timestep,
-                'dype_exponent': self.dype_exponent
+                "dype": self.dype,
+                "current_timestep": self.current_timestep,
+                "dype_exponent": self.dype_exponent,
             }
 
-            if i > 0:
+            if is_spatial:
                 max_pos = axis_pos.max().item()
                 current_patches = int(max_pos + 1)
 
-                if self.method == 'yarn' and current_patches > self.base_patches:
-                    max_pe_len = torch.tensor(current_patches, dtype=freqs_dtype, device=pos.device)
-                    cos, sin = get_1d_rotary_pos_embed(**common_kwargs, yarn=True, max_pe_len=max_pe_len,
-                                                       ori_max_pe_len=self.base_patches, **dype_kwargs)
-                elif self.method == 'ntk' and current_patches > self.base_patches:
-                    base_ntk_scale = (current_patches / self.base_patches)
-                    cos, sin = get_1d_rotary_pos_embed(**common_kwargs, ntk_factor=base_ntk_scale, **dype_kwargs)
+                if self.method == "yarn" and current_patches > self.base_patches:
+                    max_pe_len = torch.tensor(
+                        current_patches, dtype=freqs_dtype, device=pos.device
+                    )
+                    cos, sin = get_1d_rotary_pos_embed(
+                        **common_kwargs,
+                        yarn=True,
+                        max_pe_len=max_pe_len,
+                        ori_max_pe_len=self.base_patches,
+                        **dype_kwargs,
+                    )
+                elif self.method == "ntk" and current_patches > self.base_patches:
+                    base_ntk_scale = current_patches / self.base_patches
+                    cos, sin = get_1d_rotary_pos_embed(
+                        **common_kwargs,
+                        ntk_factor=base_ntk_scale,
+                        **dype_kwargs,
+                    )
                 else:
                     cos, sin = get_1d_rotary_pos_embed(**common_kwargs)
             else:

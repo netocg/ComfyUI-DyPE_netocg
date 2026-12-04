@@ -97,7 +97,7 @@ class AdvancedScheduler(io.ComfyNode):
                 io.Combo.Input("scheduler", options=["flux", "lowstep", "bong_tangent"]),
                 io.Int.Input("start_step", default=0, min=0, max=10000),
                 io.Int.Input("steps", default=20, min=1, max=10000),
-                io.Float.Input("shift", default=1.0, min=0.1, max=100.0, step=0.1),
+                io.Float.Input("shift", default=1.0, min=0.1, max=100.0, step=0.01),
                 io.Float.Input("denoise", default=1.0, min=0.0, max=1.0, step=0.01),
                 io.Int.Input("width", default=1024, min=16, max=nodes.MAX_RESOLUTION, step=1),
                 io.Int.Input("height", default=1024, min=16, max=nodes.MAX_RESOLUTION, step=1),
@@ -118,9 +118,13 @@ class AdvancedScheduler(io.ComfyNode):
 
         model_sampling = model.get_model_object("model_sampling")
 
+        diffusion_model = getattr(getattr(model, "model", None), "diffusion_model", None)
+        patch_size = int(getattr(diffusion_model, "patch_size", 2) or 2)
+        vae_scale = int(getattr(diffusion_model, "vae_scale_factor", 8) or 8)
+        token_stride = max(1, patch_size * vae_scale)  # 2 * 8 = 16 for standard Flux/Qwen
         # Determine active shift value and ensure 'mu' is always defined
         if shift == 1.0:
-            seq_len = round((width * height) / (16 * 16))
+            seq_len = round((width * height) / (token_stride * token_stride))
             mu = compute_empirical_mu(seq_len, total_steps)
             effective_shift = math.exp(mu)
         else:

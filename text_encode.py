@@ -1,3 +1,4 @@
+import math
 import nodes
 import node_helpers
 import torch
@@ -86,7 +87,7 @@ class MultiAttentionConditioning:
                 f"negative_guidance": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "precision": 1,
                                                  "tooltip": "Sets the classifier-free guidance scale for the negative conditioning."}),
                 "encode_for_chroma_model": ("BOOLEAN", {"default": False, "tooltip": "encode based on Chroma model"}),
-                "inputs_count": ("INT", {"default": 1, "min": 1, "max": 20, "step": 1,
+                "inputs_count": ("INT", {"default": 1, "min": 1, "max": 10, "step": 1,
                                          "tooltip": "Number of active regional conditioning branches."}),
             },
             "optional": {
@@ -102,7 +103,7 @@ class MultiAttentionConditioning:
                                      "tooltip": "Negative t5xxl prompt for Dual clip conditioning workflow using Flux model."}),
             }
         }
-        # Dynamically populate optional inputs up to the maximum inputs_count (20)
+        # Dynamically populate optional inputs up to the maximum inputs_count (10)
         for i in range(1, 21):
             inputs["optional"].update({
                 f"positive_clip_l_{i}": ("STRING",
@@ -388,11 +389,11 @@ class MultiAttentionConditioning:
         )
 
 
-class MultiAttentionConditioningFlux2:
+class MultiAttentionConditioningFlux3:
     """
-    A combined text encoding and regional masking node for FLUX.2 models
-    using the mistral_3_small CLIP encoder, resolution/guidance conditioning,
-    reference latents, and regional mask manipulation.
+    A combined text encoding and regional masking node for FLUX.3 models
+    using the Qwen3-VL-4B CLIP encoder, reference latents, and regional
+    mask manipulation.
     """
 
     @classmethod
@@ -400,10 +401,10 @@ class MultiAttentionConditioningFlux2:
         inputs = {
             "required": {
                 "clip": ("CLIP", {
-                    "tooltip": "FLUX.2 mistral_3_small CLIP text encoder."
+                    "tooltip": "Qwen3VL_4B CLIP text encoder for FLUX.3."
                 }),
                 "vae": ("VAE", {
-                    "tooltip": "VAE from the FLUX.2 workflow (16x downscale, 32 latent channels)."
+                    "tooltip": "VAE used for FLUX.3 latents and reference images."
                 }),
                 "empty_latent_width": ("INT", {
                     "default": 2048, "min": 256, "max": 4096, "step": 16,
@@ -427,7 +428,7 @@ class MultiAttentionConditioningFlux2:
                 }),
                 "negative_prompt": ("STRING", {
                     "multiline": False, "default": "", "dynamic_prompts": True, "forceInput": True,
-                    "tooltip": "Negative prompt encoded via mistral_3_small for FLUX.2."
+                    "tooltip": "Negative prompt encoded via Qwen3-VL for FLUX.3."
                 }),
                 "negative_guidance": ("FLOAT", {
                     "default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "precision": 1,
@@ -435,14 +436,14 @@ class MultiAttentionConditioningFlux2:
                 }),
                 "reference_latents_method": (["offset", "index", "uxo/uno"], {
                     "default": "index",
-                    "tooltip": "How connected reference images are mapped into conditioning."
+                    "tooltip": "Reference latent ordering mode (FLUX.3 orders reference_latents sequentially in list order)."
                 }),
                 "use_combined_conditioning_masks": ("BOOLEAN", {
                     "default": False,
                     "tooltip": "Use combined conditioning masks instead of inpainting_mask for inpainting."
                 }),
                 "inputs_count": ("INT", {
-                    "default": 1, "min": 1, "max": 20, "step": 1,
+                    "default": 1, "min": 1, "max": 10, "step": 1,
                     "tooltip": "Number of active regional conditioning branches."
                 }),
             }
@@ -452,14 +453,14 @@ class MultiAttentionConditioningFlux2:
             inputs["optional"].update({
                 f"positive_prompt_{i}": ("STRING", {
                     "multiline": False, "default": "", "dynamic_prompts": True, "forceInput": True,
-                    "tooltip": f"Positive prompt {i} encoded via mistral_3_small for FLUX.2."
+                    "tooltip": f"Positive prompt {i} encoded via Qwen3-VL for FLUX.3."
                 }),
                 f"positive_guidance_{i}": ("FLOAT", {
                     "default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "precision": 1,
                     "tooltip": f"Guidance value injected into positive branch {i} conditioning metadata."
                 }),
                 f"reference_to_conditioning_{i}": ("IMAGE", {
-                    "tooltip": f"Optional reference image {i} encoded into reference_latents."
+                    "tooltip": f"Optional reference image {i} passed to Qwen3-VL and encoded into reference_latents."
                 }),
                 f"conditioning_mask_{i}": ("MASK", {
                     "tooltip": f"Optional spatial mask {i} for regional conditioning."
@@ -480,23 +481,36 @@ class MultiAttentionConditioningFlux2:
 
         return inputs
 
-    RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "IMAGE", "LATENT", "MASK", "BOOLEAN")
+    RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "LATENT", "IMAGE", "MASK", "BOOLEAN")
     RETURN_NAMES = (
         "positive_conditioning_combined",
         "negative_conditioning",
-        "references_combined",
         "out_latent",
+        "references_combined",
         "masks_combined",
         "use_masks",
     )
     FUNCTION = "combine"
-    CATEGORY = "DyPE/Encoding/masking/conditioning/Flux2"
-    DESCRIPTION = "Encode mistral_3_small prompts with regional masks, reference latents, and FLUX.2 latent sizing."
-    SEARCH_ALIASES = ["combine", "flux2", "mistral", "empty latent", "inpainting", "masking", "conditioning", "DyPE"]
+    CATEGORY = "DyPE/Encoding/masking/conditioning/Flux3"
+    DESCRIPTION = "Encode Qwen3-VL prompts and reference images for FLUX.3 with regional masks and latent sizing."
+    SEARCH_ALIASES = ["combine", "flux3", "Qwen3VL", "empty latent", "inpainting", "masking", "conditioning", "DyPE"]
 
     @staticmethod
-    def _encode_mistral_prompt(clip_obj, text: str, width: int, height: int, guidance: float):
-        tokens = clip_obj.tokenize(text or "")
+    def _make_vl_image(image_tensor: torch.Tensor, target_area: int = 384 * 384) -> torch.Tensor:
+        samples = image_tensor.movedim(-1, 1)
+        _, _, h, w = samples.shape
+        scale_by = math.sqrt(target_area / max(1, h * w))
+        new_w = max(1, round(w * scale_by))
+        new_h = max(1, round(h * scale_by))
+        resized = comfy.utils.common_upscale(samples, new_w, new_h, "area", "disabled")
+        return resized.movedim(1, -1)
+
+    @staticmethod
+    def _encode_prompt(clip_obj, text: str, width: int, height: int, guidance: float, images_vl=None):
+        if images_vl:
+            tokens = clip_obj.tokenize(text or "", images=images_vl)
+        else:
+            tokens = clip_obj.tokenize(text or "")
         add_dict = {
             "width": width,
             "height": height,
@@ -510,9 +524,7 @@ class MultiAttentionConditioningFlux2:
 
     @staticmethod
     def _get_branch_prompt(kwargs: dict, idx: int) -> str:
-        direct = kwargs.get(f"positive_prompt_{idx}", "") or ""
-        if direct:
-            return direct
+        return kwargs.get(f"positive_prompt_{idx}", "") or ""
 
     def combine(
         self,
@@ -559,17 +571,15 @@ class MultiAttentionConditioningFlux2:
         canvas_h = max(16, canvas_h)
         canvas_w = max(16, canvas_w)
 
-        # 2. Encode negative prompt via mistral_3_small
+        # 2. Encode negative prompt via FLUX.3 Qwen3-VL encoder
         neg_text = (kwargs.get("negative_prompt", "") or "").strip()
-
-        negative_cond = self._encode_mistral_prompt(clip, neg_text, canvas_w, canvas_h, negative_guidance)
+        negative_cond = self._encode_prompt(clip, neg_text, canvas_w, canvas_h, negative_guidance)
         if not neg_text:
             negative_conditioning = []
             for t in negative_cond:
                 d = t[1].copy()
-                for key in ("pooled_output", "conditioning_lyrics", "conditioning_scale", "direct_context"):
-                    if d.get(key, None) is not None:
-                        d[key] = torch.zeros_like(d[key])
+                if d.get("pooled_output", None) is not None:
+                    d["pooled_output"] = torch.zeros_like(d["pooled_output"])
                 negative_conditioning.append([torch.zeros_like(t[0]), d])
         else:
             negative_conditioning = negative_cond
@@ -600,7 +610,13 @@ class MultiAttentionConditioningFlux2:
             resize_amount = kwargs.get(f"conditioning_mask_{i}_resize", 0)
             strength = kwargs.get(f"conditioning_mask_{i}_strength", 1.0)
 
-            current_cond = self._encode_mistral_prompt(clip, prompt_text, canvas_w, canvas_h, guidance)
+            branch_images_vl = None
+            if ref_image_cond is not None:
+                branch_images_vl = [self._make_vl_image(ref_image_cond.to(device))]
+
+            current_cond = self._encode_prompt(
+                clip, prompt_text, canvas_w, canvas_h, guidance, images_vl=branch_images_vl
+            )
             processed_mask = None
 
             if mask is not None:
@@ -659,7 +675,7 @@ class MultiAttentionConditioningFlux2:
                 )[0]
 
         if positive_conditioning_combined is None:
-            raise ValueError("MultiAttentionConditioningFlux2: At least one branch must be evaluated.")
+            raise ValueError("MultiAttentionConditioningFlux3: At least one branch must be evaluated.")
 
         if has_any_ref_latent:
             method = "uxo" if ("uxo" in reference_latents_method or "uso" in reference_latents_method) else reference_latents_method
@@ -668,8 +684,8 @@ class MultiAttentionConditioningFlux2:
                 {"reference_latents_method": method},
             )
 
-        # 4. FLUX.2 empty latent (16x spatial downscale, 32 channels)
-        latent_channels = getattr(vae, "latent_channels", 32)
+        # 4. FLUX.3 empty latent (128 latent channels default, 16x spatial grid alignment)
+        latent_channels = getattr(vae, "latent_channels", 128)
         latent_samples = torch.zeros(
             (batch_size, latent_channels, canvas_h // 16, canvas_w // 16),
             dtype=torch.float32,
@@ -733,8 +749,8 @@ class MultiAttentionConditioningFlux2:
         return (
             positive_conditioning_combined,
             negative_conditioning,
-            references_combined,
             out_latent,
+            references_combined,
             masks_combined,
             use_masks,
         )
@@ -771,7 +787,7 @@ class MultiAttentionConditioningQwen:
                 "inpainting_mask": ("MASK", {"tooltip": "Optional mask for inpaint workflow."}),
                 "negative_prompt": ("STRING", {"multiline": False, "default": "", "dynamic_prompts": True,
                                                "forceInput": True, "tooltip": "Negative prompt for Qwen conditioning."}),
-                "inputs_count": ("INT", {"default": 1, "min": 1, "max": 20, "step": 1,
+                "inputs_count": ("INT", {"default": 1, "min": 1, "max": 10, "step": 1,
                                          "tooltip": "Number of active regional conditioning branches."
                 }),
                 "use_combined_conditioning_masks": ("BOOLEAN", {
@@ -1111,63 +1127,69 @@ class MultiAttentionConditioningQwen:
 
 class IfConditioningsElseFallback:
     @classmethod
-    def INPUT_TYPES(s):
-        return {
+    def INPUT_TYPES(cls):
+        inputs = {
             "required": {
                 "Fallback": ("CONDITIONING",),
                 "operation": (["combine", "concat"], {"default": "combine"}),
             },
             "optional": {
                 "conditioning_1": ("CONDITIONING",),
-                "conditioning_1_switch": ("BOOLEAN", {"default": True, "label_on": "enabled", "label_off": "disabled",
-                                               "tooltip": "Use or not conditioning_1"}),
-
-                "conditioning_2": ("CONDITIONING",),
-                "conditioning_2_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_2"}),
-                "conditioning_3": ("CONDITIONING",),
-                "conditioning_3_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_3"}),
-                "conditioning_4": ("CONDITIONING",),
-                "conditioning_4_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_4"}),
-                "conditioning_5": ("CONDITIONING",),
-                "conditioning_5_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_5"}),
-                "conditioning_6": ("CONDITIONING",),
-                "conditioning_6_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_6"}),
-                "conditioning_7": ("CONDITIONING",),
-                "conditioning_7_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_6"}),
-                "conditioning_8": ("CONDITIONING",),
-                "conditioning_8_switch": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled",
-                                                      "tooltip": "Use or not conditioning_6"}),
+                "conditioning_1_switch": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "enabled",
+                        "label_off": "disabled",
+                        "tooltip": "Use or not conditioning_1",
+                    },
+                ),
             },
         }
 
-    OUTPUT_TOOLTIPS = ("Concatenated or Combined conditionings, otherwise pass the Fallback.",)
+        for i in range(2, 9):
+            inputs["optional"][f"conditioning_{i}"] = ("CONDITIONING",)
+            inputs["optional"][f"conditioning_{i}_switch"] = (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "label_on": "enabled",
+                    "label_off": "disabled",
+                    "tooltip": f"Use or not conditioning_{i}",
+                },
+            )
 
-    RETURN_TYPES = ("CONDITIONING", )
-    RETURN_NAMES = ("combined", )
+        return inputs
+
+    OUTPUT_TOOLTIPS = ("Combined or concatenated active conditionings; otherwise returns Fallback.",)
+    RETURN_TYPES = ("CONDITIONING",)
+    RETURN_NAMES = ("combined",)
     FUNCTION = "combine"
     CATEGORY = "logic/conditioning"
-    DESCRIPTION = """
-    Combines multiple conditioning nodes into one
-    """
+    DESCRIPTION = "Combines or concatenates enabled conditionings, falling back when none are active."
 
     @staticmethod
-    def combine(operation, **kwargs):
-        from nodes import ConditioningCombine
-        from nodes import ConditioningConcat
+    def combine(Fallback, operation, **kwargs):
+        from nodes import ConditioningCombine, ConditioningConcat
+
+        active_conds = []
+        for c in range(1, 9):
+            enabled = kwargs.get(f"conditioning_{c}_switch", False)
+            cond = kwargs.get(f"conditioning_{c}")
+            if enabled and cond is not None:
+                active_conds.append(cond)
+
+        if not active_conds:
+            return (Fallback,)
+
         cond_combine_node = ConditioningCombine()
         cond_concat_node = ConditioningConcat()
-        cond = kwargs["Fallback"]
-        for c in range(1, 8):
-            new_cond = kwargs[f"conditioning_{c}"]
-            if kwargs[f"conditioning_{c}_switch"]:
-                if operation == "combine":
-                    cond = cond_combine_node.combine(cond, new_cond)[0]
-                elif operation == "concat":
-                    cond = cond_concat_node.concat(cond, new_cond)[0]
-        return (cond, )
+
+        result = active_conds[0]
+        for extra_cond in active_conds[1:]:
+            if operation == "combine":
+                result = cond_combine_node.combine(result, extra_cond)[0]
+            elif operation == "concat":
+                result = cond_concat_node.concat(result, extra_cond)[0]
+
+        return (result,)
