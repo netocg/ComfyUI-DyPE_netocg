@@ -153,6 +153,8 @@ class FluxPosEmbed(nn.Module):
         spatial_axes: tuple[int, int] = (1, 2),
         base_resolution: tuple[int, int] = (1024, 1024),
         patch_size: int = 2,
+        target_patches: int = 64,
+        axis_target_patches: dict[int, int] | None = None,
     ):
         super().__init__()
         self.theta = theta
@@ -166,11 +168,27 @@ class FluxPosEmbed(nn.Module):
         base_h_patches = max(1, (base_resolution[1] // 8) // max(1, patch_size))
         base_w_patches = max(1, (base_resolution[0] // 8) // max(1, patch_size))
         self.base_patches = min(base_h_patches, base_w_patches)
+        default_target = max(self.base_patches, int(target_patches))
+        self.axis_target_patches = (
+            dict(axis_target_patches)
+            if axis_target_patches is not None
+            else {ax: default_target for ax in self.spatial_axes}
+        )
+        self._debug_prints = 0
+        self._ids_debug_prints = 0
 
     def set_timestep(self, timestep: float):
         self.current_timestep = timestep
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        if self._ids_debug_prints < 2:
+            self._ids_debug_prints += 1
+            axis_ranges = [
+                (ax, float(ids[..., ax].min().item()), float(ids[..., ax].max().item()))
+                for ax in range(ids.shape[-1])
+            ]
+            print(f"[Flux3 ids Debug] shape={tuple(ids.shape)} per_axis(min,max)={axis_ranges}")
+
         n_axes = ids.shape[-1]
         emb_parts = []
         pos = ids.float()
@@ -198,10 +216,22 @@ class FluxPosEmbed(nn.Module):
             if is_spatial:
                 max_pos = axis_pos.max().item()
                 current_patches = int(max_pos + 1)
+                axis_target = self.axis_target_patches.get(i, self.base_patches)
+                effective_patches = max(current_patches, axis_target)
 
-                if self.method == "yarn" and current_patches > self.base_patches:
+                if effective_patches > self.base_patches and self._debug_prints < 6:
+                    self._debug_prints += 1
+                    print(
+                        f"[DyPE Debug] axis={i} method={self.method} "
+                        f"pos_shape={tuple(axis_pos.shape)} max_pos={max_pos} "
+                        f"current_patches={current_patches} axis_target={axis_target} "
+                        f"effective_patches={effective_patches} base_patches={self.base_patches} "
+                        f"t={self.current_timestep:.3f} exp={self.dype_exponent:.4f}"
+                    )
+
+                if self.method == "yarn" and effective_patches > self.base_patches:
                     max_pe_len = torch.tensor(
-                        current_patches, dtype=freqs_dtype, device=pos.device
+                        effective_patches, dtype=freqs_dtype, device=pos.device
                     )
                     cos, sin = get_1d_rotary_pos_embed(
                         **common_kwargs,
@@ -210,8 +240,8 @@ class FluxPosEmbed(nn.Module):
                         ori_max_pe_len=self.base_patches,
                         **dype_kwargs,
                     )
-                elif self.method == "ntk" and current_patches > self.base_patches:
-                    base_ntk_scale = current_patches / self.base_patches
+                elif self.method == "ntk" and effective_patches > self.base_patches:
+                    base_ntk_scale = effective_patches / self.base_patches
                     cos, sin = get_1d_rotary_pos_embed(
                         **common_kwargs,
                         ntk_factor=base_ntk_scale,
@@ -237,16 +267,18 @@ def apply_dype_to_flux(model: ModelPatcher, width: int, height: int, method: str
                        dype_exponent: float) -> ModelPatcher:
     m = model.clone()
 
-    # Automatically scale the exponent based on resolution scale using width and height
     patch_size = 2  # Flux patch size
     latent_h, latent_w = height // 8, width // 8
     padded_h = math.ceil(latent_h / patch_size) * patch_size
     padded_w = math.ceil(latent_w / patch_size) * patch_size
-    image_seq_len = (padded_h // patch_size) * (padded_w // patch_size)
+    h_patches = padded_h // patch_size
+    w_patches = padded_w // patch_size
+    image_seq_len = h_patches * w_patches
+    target_patches = max(h_patches, w_patches)
+    axis_target_patches = {1: h_patches, 2: w_patches}
 
     base_seq_len = 4096  # 1024x1024 base tokens
-    # Scale linearly with token sequence length (image_seq_len / base_seq_len)
-    seq_ratio = image_seq_len / base_seq_len  # 1.0 at 1k, 4.0 at 2k, 16.0 at 4k
+    seq_ratio = image_seq_len / base_seq_len
     effective_exponent = dype_exponent * (1.0 + (max(1.0, seq_ratio) - 1.0) / 15.0)
 
     try:
@@ -255,7 +287,15 @@ def apply_dype_to_flux(model: ModelPatcher, width: int, height: int, method: str
     except AttributeError:
         raise ValueError("The provided model is not a compatible FLUX model supporting pe_embedder.")
 
-    new_pe_embedder = FluxPosEmbed(theta, axes_dim, method, enable_dype, effective_exponent)
+    new_pe_embedder = FluxPosEmbed(
+        theta,
+        axes_dim,
+        method,
+        enable_dype,
+        effective_exponent,
+        target_patches=target_patches,
+        axis_target_patches=axis_target_patches,
+    )
     m.add_object_patch("diffusion_model.pe_embedder", new_pe_embedder)
 
     sigma_max = 1.0
@@ -322,7 +362,7 @@ class DyPE_FLUX(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "dype_exponent",
-                    default=2.0, min=0.0, max=4.0, step=0.1,
+                    default=2.0, min=0.0, max=4.0, step=0.01,
                     optional=True,
                     tooltip="Controls DyPE strength over time (λt). 2.0=Exponential (best for 4K+), 1.0=Linear, 0.5=Sub-linear (better for ~2K)."
                 ),
